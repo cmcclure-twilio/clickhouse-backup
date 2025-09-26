@@ -1,0 +1,61 @@
+# Performance Tuning Configuration for Incremental Backups
+# This configuration optimizes clickhouse-backup for large incremental backup chains
+
+general:
+  ## 1. Enable Download by Part Processing
+  # This prevents recursive downloading of entire backup chains upfront
+  # (EXISTING PARAMETER - already defaults to true in current version)
+  download_by_part: true
+
+  ## 2. Increase Download Concurrency  
+  # Process multiple parts/metadata files in parallel
+  # (EXISTING PARAMETER with environment variable: DOWNLOAD_CONCURRENCY)
+  download_concurrency: 16  # Increase from typical default of sqrt(CPU_CORES/2)
+
+  ## 3. Enable Resumable State
+  # (EXISTING PARAMETER - already defaults to true in current version)
+  use_resumable_state: true
+
+  ## 4. Retry Configuration
+  # Optimize retry settings for metadata operations
+  # (EXISTING PARAMETERS with environment variables)
+  retries_on_failure: 3          # RETRIES_ON_FAILURE (default: 3)
+  retries_pause: "5s"            # RETRIES_PAUSE (default: "5s") 
+  
+  ## 5. Bandwidth Limits (set to unlimited for fastest processing)
+  # (EXISTING PARAMETERS)
+  download_max_bytes_per_second: 0  # DOWNLOAD_MAX_BYTES_PER_SECOND - unlimited
+  upload_max_bytes_per_second: 0    # UPLOAD_MAX_BYTES_PER_SECOND - for consistency
+
+clickhouse:
+  ## 6. Connection Pool Settings
+  # Increase max connections to match download concurrency
+  # (EXISTING PARAMETER with environment variable: CLICKHOUSE_MAX_CONNECTIONS)
+  max_connections: 16  # Should match download_concurrency
+
+s3:
+  ## 7. S3 Optimizations (if using S3 storage)
+  # (EXISTING PARAMETERS)
+  max_parts_count: 10000              # S3_MAX_PARTS_COUNT (default varies)
+  allow_multipart_download: true      # S3_ALLOW_MULTIPART_DOWNLOAD (default: false)
+  concurrency: 16                     # S3_CONCURRENCY (should match download_concurrency)
+
+azblob:
+  ## 8. Azure Blob Optimizations (if using Azure storage)
+  # (EXISTING PARAMETERS)
+  max_parts_count: 10000              # AZBLOB_MAX_PARTS_COUNT
+
+gcs:
+  ## 9. GCS Optimizations (if using Google Cloud Storage)
+  # (EXISTING PARAMETERS)
+  client_pool_size: 48                # GCS_CLIENT_POOL_SIZE (should be 3x download_concurrency)
+
+# CLI Usage Examples:
+# Set via environment variables:
+#   DOWNLOAD_CONCURRENCY=16 CLICKHOUSE_MAX_CONNECTIONS=16 clickhouse-backup restore_remote my_backup
+#
+# Set via config file:
+#   clickhouse-backup --config=/path/to/performance-config.yml restore_remote my_backup
+#
+# Note: There are currently no CLI flags for download_concurrency or max_connections.
+# These must be set via config file or environment variables.

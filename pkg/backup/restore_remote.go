@@ -4,11 +4,24 @@ import (
 	"errors"
 
 	"github.com/Altinity/clickhouse-backup/v2/pkg/pidlock"
+	"github.com/rs/zerolog/log"
 )
 
 func (b *Backuper) RestoreFromRemote(backupName, tablePattern string, databaseMapping, tableMapping, partitions, skipProjections []string, schemaOnly, dataOnly, dropExists, ignoreDependencies, restoreRBAC, rbacOnly, restoreConfigs, configsOnly, restoreNamedCollections, namedCollectionsOnly, resume, schemaAsAttach, replicatedCopyToDetached, hardlinkExistsFiles bool, version string, commandId int) error {
 	// don't need to create pid separately because we combine Download+Restore
 	defer pidlock.RemovePidFile(backupName)
+
+	// Apply performance optimizations for incremental backup restore
+	optimizer := NewPerformanceOptimizer(b)
+	optimizer.ApplyOptimizations(b)
+	defer optimizer.RestoreOriginalConfiguration(b)
+
+	log.Info().
+		Str("backup", backupName).
+		Bool("download_by_part", b.cfg.General.DownloadByPart).
+		Uint8("download_concurrency", b.cfg.General.DownloadConcurrency).
+		Msg("Starting optimized restore from remote")
+
 	if err := b.Download(backupName, tablePattern, partitions, schemaOnly, rbacOnly, configsOnly, namedCollectionsOnly, resume, hardlinkExistsFiles, version, commandId); err != nil {
 		// https://github.com/Altinity/clickhouse-backup/issues/625
 		if !errors.Is(err, ErrBackupIsAlreadyExists) {

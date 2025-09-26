@@ -916,6 +916,41 @@ func (b *Backuper) downloadDiffParts(ctx context.Context, remoteBackup metadata.
 	diffRemoteFilesLock := &sync.Mutex{}
 	isRebalancedAfterHardLinks := false
 
+	// Create optimized batch resolver for efficient backup chain processing
+	batchResolver := NewBatchPartResolver(b)
+
+	// Collect all required parts for batch processing
+	var requiredParts []string
+	partToDiskMap := make(map[string]string)
+	partToIndexMap := make(map[string]int)
+
+	for disk, parts := range table.Parts {
+		for i, part := range parts {
+			if part.Required {
+				requiredParts = append(requiredParts, part.Name)
+				partToDiskMap[part.Name] = disk
+				partToIndexMap[part.Name] = i
+			}
+		}
+	}
+
+	// Batch resolve all required parts locations at once
+	var partLocations map[string]*PartLocation
+	if len(requiredParts) > 0 {
+		tableTitle := metadata.TableTitle{Database: table.Database, Table: table.Table}
+		var err error
+		partLocations, err = batchResolver.BatchResolvePartsLocation(ctx, remoteBackup.BackupName, tableTitle, requiredParts)
+		if err != nil {
+			log.Warn().Err(err).Msg("batch part resolution failed, falling back to individual processing")
+			partLocations = make(map[string]*PartLocation)
+		}
+		log.Info().
+			Str("table", fmt.Sprintf("%s.%s", table.Database, table.Table)).
+			Int("resolved_parts", len(partLocations)).
+			Int("total_required", len(requiredParts)).
+			Msg("batch part resolution completed")
+	}
+
 	for disk, parts := range table.Parts {
 		diskPath, diskExists := b.DiskToPathMap[disk]
 		for i, part := range parts {
@@ -986,7 +1021,17 @@ func (b *Backuper) downloadDiffParts(ctx context.Context, remoteBackup metadata.
 							return nil
 						}
 					}
-					tableRemoteFiles, findErr := b.findDiffBackupFilesRemote(downloadDiffCtx, remoteBackup, table, diskForDownload, partForDownload)
+
+					// Use pre-resolved part location if available
+					var findErr error
+					var tableRemoteFiles map[string]string
+					if partLocation, exists := partLocations[partForDownload.Name]; exists && partLocation != nil {
+						tableRemoteFiles, findErr = b.buildRemoteFilesFromPartLocation(partLocation, diskForDownload, table)
+					} else {
+						// Fallback to old method
+						tableRemoteFiles, findErr = b.findDiffBackupFilesRemote(downloadDiffCtx, remoteBackup, table, diskForDownload, partForDownload)
+					}
+
 					if findErr != nil {
 						return findErr
 					}
@@ -1310,6 +1355,37 @@ func (b *Backuper) makePartHardlinks(exists, new string) error {
 		return walkErr
 	}
 	return nil
+}
+
+// buildRemoteFilesFromPartLocation builds the remote file paths from a resolved part location
+func (b *Backuper) buildRemoteFilesFromPartLocation(partLocation *PartLocation, localDisk string, table metadata.TableMetadata) (map[string]string, error) {
+	tableRemoteFiles := make(map[string]string)
+	dbAndTableDir := path.Join(common.TablePathEncode(table.Database), common.TablePathEncode(table.Table))
+
+	// Get the required backup metadata
+	requiredBackup, err := b.ReadBackupMetadataRemote(context.Background(), partLocation.BackupName)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read backup metadata for %s: %v", partLocation.BackupName, err)
+	}
+
+	// Handle directory format
+	if requiredBackup.DataFormat == DirectoryFormat {
+		tableRemotePath := path.Join(partLocation.BackupName, "shadow", dbAndTableDir, partLocation.DiskName, partLocation.Part.Name)
+		localTableDir := path.Join(b.DiskToPathMap[localDisk], "backup", partLocation.BackupName, "shadow", dbAndTableDir, localDisk)
+		tableRemoteFiles[tableRemotePath] = localTableDir
+		return tableRemoteFiles, nil
+	}
+
+	// Handle archive format - find files for this part
+	localTableDir := path.Join(b.DiskToPathMap[localDisk], "backup", partLocation.BackupName, "shadow", dbAndTableDir, localDisk)
+	for _, remoteFile := range partLocation.TableMeta.Files[partLocation.DiskName] {
+		if strings.Contains(remoteFile, partLocation.Part.Name) {
+			fullRemoteFile := path.Join(partLocation.BackupName, "shadow", dbAndTableDir, remoteFile)
+			tableRemoteFiles[fullRemoteFile] = localTableDir
+		}
+	}
+
+	return tableRemoteFiles, nil
 }
 
 func (b *Backuper) downloadSingleBackupFile(ctx context.Context, remoteFile string, localFile string, disks []clickhouse.Disk) (int64, error) {
